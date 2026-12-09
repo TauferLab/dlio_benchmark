@@ -546,6 +546,9 @@ def test_pytorch_multiprocessing_context(nt, context) -> None:
                                             ("mmap_indexed_binary", "pytorch", "dali", False),
                                             ])
 def test_train(fmt, framework, dataloader, is_even) -> None:
+    if dataloader == "dali":
+        # DALI moved from the base install to the cuda extra.
+        pytest.importorskip("nvidia.dali")
     init()
     clean()
     if is_even:
@@ -612,6 +615,117 @@ def test_uneven_samples_deadlock(fmt, framework, dataloader, num_files, batch_si
 
 
 @pytest.mark.timeout(TEST_TIMEOUT_SECONDS, method="thread")
+@pytest.mark.parametrize("fmt, framework, dataloader, num_files, num_samples_per_file, batch_size", [
+    ("indexed_binary", "pytorch", "pytorch", 2, 64, 8),
+    ("indexed_binary", "pytorch", "pytorch", 25, 6, 4),
+    ("indexed_binary", "pytorch", "pytorch", 13, 50, 8),
+    ("indexed_binary", "tensorflow", "tensorflow", 25, 6, 4),
+    ("tfrecord", "tensorflow", "tensorflow", 5, 3, 5),
+])
+def test_uneven_samples_multi_sample_files(fmt, framework, dataloader, num_files, num_samples_per_file, batch_size) -> None:
+    init()
+    clean()
+    epochs = 2
+    if comm.rank == 0:
+        logging.info("")
+        logging.info("=" * 80)
+        logging.info(f" DLIO test: uneven samples with multi-sample files ({fmt}, {num_files} files x {num_samples_per_file} samples, bs={batch_size})")
+        logging.info("=" * 80)
+    with initialize_config_dir(version_base=None, config_dir=config_dir):
+        cfg = compose(config_name='config', overrides=[
+            '++workload.workflow.train=True',
+            '++workload.workflow.generate_data=True',
+            f'++workload.framework={framework}',
+            f'++workload.reader.data_loader={dataloader}',
+            f'++workload.dataset.format={fmt}',
+            f'++workload.dataset.num_samples_per_file={num_samples_per_file}',
+            f'++workload.reader.batch_size={batch_size}',
+            '++workload.train.computation_time=0.01',
+            '++workload.evaluation.eval_time=0.005',
+            f'++workload.train.epochs={epochs}',
+            f'++workload.dataset.num_files_train={num_files}',
+            '++workload.reader.read_threads=1',
+        ])
+        benchmark = run_benchmark(cfg)
+    # No file is trimmed: the samples are aligned, and every rank runs the
+    # whole steps they allow, in every epoch.
+    steps = num_files * num_samples_per_file // (batch_size * comm.size)
+    assert benchmark.args.num_files_train == num_files
+    assert benchmark.args.total_samples_train == steps * batch_size * comm.size
+    for epoch in range(1, epochs + 1):
+        proc = benchmark.stats.output[epoch]['proc']
+        assert sum(len(proc[block]) for block in proc if block.startswith('block')) == steps
+    clean()
+    finalize()
+
+
+@pytest.mark.timeout(TEST_TIMEOUT_SECONDS, method="thread")
+@pytest.mark.parametrize("num_files, expected_rank_ids, expected_ids", [
+    (5, [[0, 1, 2, 9, 12], [3, 4, 5, 10, 13], [6, 7, 8, 11, 14]], list(range(15))),
+    (6, [[0, 1, 2, 9, 10], [3, 4, 5, 12, 13], [6, 7, 8, 15, 16]],
+     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 16]),
+])
+def test_tfrecord_shards_preserve_record_ids(tmp_path, num_files, expected_rank_ids, expected_ids) -> None:
+    """Hybrid sharding must preserve record IDs and read only the remainder collectively."""
+    import tensorflow as tf
+    from types import SimpleNamespace
+    from dlio_benchmark.common.enumerations import Shuffle
+    from dlio_benchmark.reader.tf_reader import TFReader
+
+    comm_size = 3
+    num_samples_per_file = 3
+    file_list = []
+    for file_index in range(num_files):
+        path = tmp_path / f"train_{file_index}.tfrecord"
+        with tf.io.TFRecordWriter(str(path)) as writer:
+            for record_id in range(file_index * num_samples_per_file,
+                                   (file_index + 1) * num_samples_per_file):
+                features = tf.train.Features(feature={
+                    'image': tf.train.Feature(bytes_list=tf.train.BytesList(
+                        value=[record_id.to_bytes(4, byteorder='little')])),
+                    'size': tf.train.Feature(int64_list=tf.train.Int64List(value=[record_id])),
+                })
+                writer.write(tf.train.Example(features=features).SerializeToString())
+        file_list.append(str(path))
+
+    def parse_record_id(serialized):
+        parsed = tf.io.parse_example(serialized, {
+            'size': tf.io.FixedLenFeature([], tf.int64),
+        })
+        return tf.cast(parsed['size'], tf.uint8)
+
+    observed_ids = []
+    for rank in range(comm_size):
+        # Bypass the benchmark harness deliberately: supply exactly the
+        # attributes whose contract this TFReader.next() unit test exercises.
+        reader = TFReader.__new__(TFReader)
+        reader._file_list = file_list
+        reader.batch_size = 5
+        reader.thread_index = -1
+        reader.logger = logging.getLogger(__name__)
+        reader._args = SimpleNamespace(
+            comm_size=comm_size,
+            my_rank=rank,
+            num_samples_per_file=num_samples_per_file,
+            transfer_size=None,
+            read_threads=1,
+            sample_shuffle=Shuffle.OFF,
+            computation_threads=1,
+            epochs=1,
+            prefetch_size=0,
+        )
+        reader._parse_image = parse_record_id
+        batches = list(reader.next())
+        assert len(batches) == 1
+        assert len(batches[0]) == 1
+        record_ids = batches[0][0].numpy().tolist()
+        assert record_ids == expected_rank_ids[rank]
+        observed_ids.extend(record_ids)
+
+    assert sorted(observed_ids) == expected_ids
+
+
+@pytest.mark.timeout(TEST_TIMEOUT_SECONDS, method="thread")
 @pytest.mark.parametrize("fmt, framework", [("png", "tensorflow"), ("npz", "tensorflow"),
                                             ("jpeg", "tensorflow"), ("tfrecord", "tensorflow"),
                                             ("hdf5", "tensorflow"), ("csv", "tensorflow"),
@@ -645,6 +759,41 @@ def test_custom_storage_root_train(fmt, framework) -> None:
         benchmark = run_benchmark(cfg)
     clean(storage_root)
     finalize()
+
+@pytest.mark.timeout(TEST_TIMEOUT_SECONDS, method="thread")
+@pytest.mark.parametrize("evaluate", [False, True])
+def test_fileless_synthetic_train_and_eval(evaluate) -> None:
+    """synthetic runs from the configured counts with no dataset on disk, on any number of ranks."""
+    init()
+    clean()
+    num_files_eval = 2 if evaluate else 0
+    with initialize_config_dir(version_base=None, config_dir=config_dir):
+        cfg = compose(config_name='config', overrides=[
+            '++workload.framework=pytorch',
+            '++workload.reader.data_loader=synthetic',
+            '++workload.workflow.train=True',
+            f'++workload.workflow.evaluation={evaluate}',
+            '++workload.workflow.generate_data=False',
+            '++workload.dataset.num_files_train=4',
+            f'++workload.dataset.num_files_eval={num_files_eval}',
+            '++workload.dataset.num_samples_per_file=2',
+            '++workload.dataset.num_subfolders_train=0',
+            '++workload.dataset.num_subfolders_eval=0',
+            '++workload.reader.batch_size=2',
+            '++workload.reader.batch_size_eval=2',
+            '++workload.train.epochs=1',
+            '++workload.train.computation_time=0',
+            '++workload.evaluation.eval_time=0',
+        ])
+        benchmark = run_benchmark(cfg)
+        assert benchmark.steps_per_epoch == 8 // (2 * benchmark.comm_size)
+        assert benchmark.args.training_steps == 8 // (2 * benchmark.comm_size)
+        assert benchmark.args.eval_steps == (4 // (2 * benchmark.comm_size) if evaluate else 0)
+        assert benchmark.args.total_samples_train == 8
+        assert benchmark.args.total_samples_eval == (4 if evaluate else 0)
+    clean()
+    finalize()
+
 
 compute_time_distributions = {
     "uniform": {"type": "uniform", "min": 1.0, "max": 2.0},

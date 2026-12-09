@@ -33,7 +33,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 from dlio_benchmark.checkpointing.checkpointing_factory import CheckpointingFactory
 from dlio_benchmark.common.constants import MODULE_DLIO_BENCHMARK
-from dlio_benchmark.common.enumerations import DatasetType, MetadataType
+from dlio_benchmark.common.enumerations import DatasetType, MetadataType, Model, DataLoaderType
 from dlio_benchmark.utils.utility import utcnow, DLIOMPI, Profile, dft_ai, DLIOLogger
 from dlio_benchmark.utils.statscounter import StatsCounter
 from dlio_benchmark.utils.config import LoadConfig, ConfigArguments, GetConfig
@@ -69,8 +69,6 @@ class DLIOBenchmark(object):
         t0 = time()
         self.args = ConfigArguments.get_instance()
         LoadConfig(self.args, cfg)
-        self.storage = StorageFactory().get_storage(self.args.storage_type, self.args.storage_root,
-                                                    self.args.framework)
 
         self.output_folder = self.args.output_folder
         os.makedirs(self.args.output_folder, mode=0o755, exist_ok=True)
@@ -79,10 +77,20 @@ class DLIOBenchmark(object):
         self.comm_size = self.args.comm_size = DLIOMPI.get_instance().size()
         self.data_folder = self.args.data_folder
         self.storage_root = self.args.storage_root
+        self.args.validate_native_compute()
+        run_native = (
+            self.args.compute
+            and (self.args.do_train or self.args.do_eval)
+            and not self.args.generate_only
+            and not self.args.checkpoint_only
+        )
+        model_enum = self.args.model if run_native else Model.DEFAULT
+        self.framework = FrameworkFactory().get_framework(self.args.framework,
+                                                          self.args.do_profiling, model_enum)
+        self.storage = StorageFactory().get_storage(self.args.storage_type, self.args.storage_root,
+                                                    self.args.framework)
         if self.args.storage_root:
             self.storage.create_namespace(exist_ok=True)
-        self.framework = FrameworkFactory().get_framework(self.args.framework,
-                                                          self.args.do_profiling)
 
         # Delete previous logfile
         if self.my_rank == 0:
@@ -174,7 +182,7 @@ class DLIOBenchmark(object):
         file_list_train = []
         file_list_eval = []
         num_subfolders = 0
-        if self.args.do_train:
+        if self.args.do_train and self.args.data_loader != DataLoaderType.SYNTHETIC:
             for dataset_type in [DatasetType.TRAIN, DatasetType.VALID]:
                 if dataset_type == DatasetType.TRAIN:
                     num_subfolders = self.num_subfolders_train
@@ -221,30 +229,6 @@ class DLIOBenchmark(object):
                     f"Number of files for evaluation in {os.path.join(self.args.data_folder, f'{DatasetType.VALID}')} ({len(file_list_eval)}) is more than requested ({self.num_files_eval}). A subset of files will be used ")
                 file_list_eval = file_list_eval[:self.num_files_eval]
 
-            """
-            _train and _eavl routines are expecting the same numbers of steps per epoch for each rank, enforced by barrier in the loop.
-            Providing number of train or eval that is not evenly divisible between ranks will lead to a deadlock as one of the ranks would do one less iteration.
-            This is especially noticeable in case of PyTorch Dataloader that drops last item in batch if it's less that batch size.
-            Adjusting number of sample files for even distribution across ranks here, at the source remove dependency on the individual data loader implementations.
-            """
-            samples_per_step_train = self.num_samples * self.batch_size * self.comm_size
-            aligned_samples_train = (self.num_files_train // samples_per_step_train) * samples_per_step_train
-            if self.num_files_train != aligned_samples_train:
-                if self.args.my_rank == 0:
-                    self.logger.warning(f"Trimming number of training files ({self.num_files_train} -> {aligned_samples_train}) to have equal number of train steps for all ranks")
-
-                self.num_files_train = aligned_samples_train
-                file_list_train = file_list_train[:self.num_files_train]
-
-            samples_per_step_eval = self.num_samples * self.batch_size_eval * self.comm_size
-            aligned_samples_eval = (self.num_files_eval // samples_per_step_eval) * samples_per_step_eval
-            if self.num_files_eval != aligned_samples_eval:
-                if self.args.my_rank == 0:
-                    self.logger.warning(f"Trimming number of evaluation files ({self.num_files_eval} -> {aligned_samples_eval}) to have equal number of eval steps for all ranks")
-
-                self.num_files_eval = aligned_samples_eval
-                file_list_eval = file_list_eval[:self.num_files_eval]
-
         self.args.derive_configurations(file_list_train, file_list_eval)
         self.args.validate()
         self.checkpointing_mechanism = None
@@ -272,7 +256,7 @@ class DLIOBenchmark(object):
             self.stats.eval_batch_loaded(epoch, step)
             eval_time = self.eval_time
             self.stats.start_compute()
-            self.framework.compute(batch, epoch, step, eval_time)
+            self.framework.evaluate(batch, epoch, step, eval_time)
             self.stats.eval_batch_processed(epoch, step)
             step += 1
             self.stats.start_loading()
@@ -286,10 +270,30 @@ class DLIOBenchmark(object):
         self.stats.start_epoch()
         if self.args.num_checkpoints_write > 0:
             self._checkpoint_write()
-        num_checkpoints_exists = len(self.storage.walk_node(self.args.checkpoint_folder))
-        if num_checkpoints_exists < self.args.num_checkpoints_read:
-            raise Exception("Number of checkpoints to be read: {self.args.num_checkpoints_read} is more than the number of checkpoints available: {num_checkpoints_exists}")
+        # Discover existing checkpoints on rank 0 only, then broadcast the count.
+        # Running walk_node() on every rank issues one (recursive) listing per
+        # rank; at scale (e.g. 512 ranks) the concurrent LISTs can overwhelm an
+        # object-store endpoint, which responds with SlowDown/503. If the backend
+        # swallows that error into an empty list, the count is misread as
+        # "0 checkpoints available" and an otherwise-valid read is aborted. The
+        # read loop reconstructs checkpoint names deterministically, so the
+        # listing is only needed for the count.
         if self.args.num_checkpoints_read > 0:
+            listing_result = None
+            listing_exception = None
+            if self.comm.rank == 0:
+                try:
+                    listing_result = (len(self.storage.walk_node(self.args.checkpoint_folder)), None)
+                except Exception as exc:
+                    listing_exception = exc
+                    # Broadcast serializable error text so every rank can leave the
+                    # collective before raising, including for non-pickleable errors.
+                    listing_result = (None, f"{type(exc).__name__}: {exc}")
+            num_checkpoints_exists, listing_error = self.comm.bcast(listing_result, root=0)
+            if listing_error is not None:
+                raise RuntimeError(f"Checkpoint listing failed on rank 0: {listing_error}") from listing_exception
+            if num_checkpoints_exists < self.args.num_checkpoints_read:
+                raise Exception(f"Number of checkpoints to be read: {self.args.num_checkpoints_read} is more than the number of checkpoints available: {num_checkpoints_exists}")
             self._checkpoint_read()
         self.stats.end_epoch()
 
@@ -459,6 +463,7 @@ class DLIOBenchmark(object):
 
         global dftracer, dftracer_initialize, dftracer_finalize
 
+        self.framework.finalize()
         self.comm.barrier()
         if self.checkpointing_mechanism:
             self.checkpointing_mechanism.finalize()

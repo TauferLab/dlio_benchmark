@@ -1,5 +1,6 @@
 """
    Copyright (c) 2025, UChicago Argonne, LLC
+   Copyright (c) 2026, Enakta Labs, LTD
    All Rights Reserved
 
    Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +18,7 @@
 import math
 import pickle
 import torch
+from abc import abstractmethod
 from torch.utils.data import Dataset, DataLoader
 from torch.utils.data.sampler import Sampler
 
@@ -82,37 +84,69 @@ class TorchDataset(Dataset):
 
 
 class dlio_sampler(Sampler):
-    def __init__(self, rank, size, num_samples, epochs):
+    """
+    Yields this rank's sample indices.
+
+    The per-epoch shuffle is computed by ConfigArguments.reconfigure() and
+    stored (in shuffled order) in the global index map. The sampler must
+    follow that order, otherwise the DataLoader reads the samples in
+    ascending order every epoch regardless of sample_shuffle. The map is
+    looked up on every __iter__ so that each epoch picks up the order built
+    by the latest reconfigure() call.
+
+    The map is read from the ConfigArguments object the data loader was built
+    with (args), the one main.py keeps reconfiguring. It must not be looked up
+    through ConfigArguments.get_instance(): with read_threads=0 TorchDataset
+    runs worker_init() in this process, and unpickling the config there
+    replaces the singleton with a copy that still holds the first epoch's map.
+    """
+    def __init__(self, rank, size, num_samples, epochs, dataset_type=None, args=None):
         self.size = size
         self.rank = rank
         self.num_samples = num_samples
         self.epochs = epochs
-        samples_per_proc = int(math.ceil(num_samples/size)) 
+        self.dataset_type = dataset_type
+        self._args = args
+        samples_per_proc = int(math.ceil(num_samples/size))
         start_sample = self.rank * samples_per_proc
         end_sample = (self.rank + 1) * samples_per_proc - 1
         if end_sample > num_samples - 1:
             end_sample = num_samples - 1
         self.indices = list(range(start_sample, end_sample + 1))
 
-
     def __len__(self):
         return self.num_samples
 
+    def _current_indices(self):
+        if self.dataset_type is None:
+            return self.indices
+        args = self._args if self._args is not None else ConfigArguments.get_instance()
+        index_map = (args.train_global_index_map if self.dataset_type is DatasetType.TRAIN
+                     else args.val_global_index_map)
+        if not index_map:
+            return self.indices
+        # dict preserves insertion order == the shuffled order for this epoch
+        return [int(i) for i in index_map.keys()]
+
     def __iter__(self):
-        for sample in self.indices:
+        for sample in self._current_indices():
             yield sample
 
 
-class TorchDataLoader(BaseDataLoader):
+class BaseTorchDataLoader(BaseDataLoader):
     @dlp.log_init
-    def __init__(self, format_type, dataset_type, epoch_number):
-        super().__init__(format_type, dataset_type, epoch_number, DataLoaderType.PYTORCH)
+    def __init__(self, format_type, dataset_type, epoch_number, data_loader_type):
+        super().__init__(format_type, dataset_type, epoch_number, data_loader_type)
+
+    @abstractmethod
+    def get_dataset(self) -> Dataset:
+        return None
 
     @dlp.log
     def read(self):
-        dataset = TorchDataset(self.format_type, self.dataset_type, self.epoch_number, self.num_samples,
-                               self._args.read_threads, self.batch_size)
-        sampler = dlio_sampler(self._args.my_rank, self._args.comm_size, self.num_samples, self._args.epochs)
+        dataset = self.get_dataset()
+        sampler = dlio_sampler(self._args.my_rank, self._args.comm_size, self.num_samples, self._args.epochs,
+                               self.dataset_type, self._args)
         if self._args.read_threads >= 1:
             prefetch_factor = math.ceil(self._args.prefetch_size / self._args.read_threads)
         else:
@@ -132,7 +166,7 @@ class TorchDataLoader(BaseDataLoader):
         else:
             kwargs={'multiprocessing_context':self._args.multiprocessing_context,
                     'prefetch_factor': prefetch_factor}
-            if torch.__version__ != '1.3.1':       
+            if torch.__version__ != '1.3.1':
                 kwargs['persistent_workers'] = True
         if torch.__version__ == '1.3.1':
             if 'prefetch_factor' in kwargs:
@@ -143,9 +177,9 @@ class TorchDataLoader(BaseDataLoader):
                                        num_workers=self._args.read_threads,
                                        pin_memory=self._args.pin_memory,
                                        drop_last=True,
-                                       worker_init_fn=dataset.worker_init, 
+                                       worker_init_fn=dataset.worker_init,
                                        **kwargs)
-        else: 
+        else:
             self._dataset = DataLoader(dataset,
                                        batch_size=self.batch_size,
                                        sampler=sampler,
@@ -173,6 +207,23 @@ class TorchDataLoader(BaseDataLoader):
         dlp.update(epoch=self.epoch_number)
         dft_ai.update(epoch=self.epoch_number)
 
+    def iter_batches(self):
+        """Yield the DataLoader's batches without dataloader fetch events.
+
+        For loaders that cache these batches (load_mem): the caching pass is
+        not a training step, so it must not emit fetch events or step tags.
+        """
+        yield from self._dataset
+
     @dlp.log
     def finalize(self):
         pass
+
+class TorchDataLoader(BaseTorchDataLoader):
+    @dlp.log_init
+    def __init__(self, format_type, dataset_type, epoch_number):
+        super().__init__(format_type, dataset_type, epoch_number, DataLoaderType.PYTORCH)
+
+    def get_dataset(self) -> Dataset:
+        return TorchDataset(self.format_type, self.dataset_type, self.epoch_number, self.num_samples,
+                            self.read_threads, self.batch_size)

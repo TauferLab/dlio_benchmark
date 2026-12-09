@@ -59,6 +59,7 @@ class StorageType(Enum):
     PARALLEL_FS = 'parallel_fs'
     S3 = 's3'
     AISTORE = 'aistore'
+    DAOS_PYTORCH = 'daos_pytorch'
 
     def __str__(self):
         return self.value
@@ -107,6 +108,19 @@ class FrameworkType(Enum):
     """
     TENSORFLOW = 'tensorflow'
     PYTORCH = 'pytorch'
+
+    def __str__(self):
+        return self.value
+
+class Model(Enum):
+    """
+    Different Model Architectures
+    """
+    RESNET = 'resnet50'
+    UNET = 'unet3d'
+    BERT = 'bert'
+    SLEEP = 'sleep'
+    DEFAULT = 'default'
 
     def __str__(self):
         return self.value
@@ -174,6 +188,8 @@ class DataLoaderType(Enum):
     CUSTOM='custom'
     NONE='none'
     SYNTHETIC='synthetic'
+    DAOS_PYTORCH="daos_pytorch"
+    LOAD_MEM='load_mem'
     
     def __str__(self):
         return self.value

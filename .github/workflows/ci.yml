@@ -19,6 +19,8 @@ jobs:
     env:
       CC: gcc-${{ matrix.gcc }}
       CXX: g++-${{ matrix.gcc }}
+      DAOS_CONT: "dlio-cont"
+      DAOS_POOL: "dlio-pool"
       DFTRACER_BUILD_TYPE: "Debug"
       DFTRACER_ENABLE: 1
       DFTRACER_LOG_LEVEL: "INFO"
@@ -69,7 +71,10 @@ jobs:
           python -m venv ${VENV_PATH}
           source ${VENV_PATH}/bin/activate
           pip install --upgrade pip
-          pip install .[test]
+          pip install torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
+          # Add `cuda` alongside the pre-installed CPU PyTorch wheels only to pull in
+          # nvidia-dali-cuda120 for CPU DALI reader tests without replacing torch+cpu.
+          pip install ".[cpu,cuda,test]"
       - name: Install DLIO via requirements.txt
         if: matrix.venv == 'via-reqs' && steps.cache-modules.outputs.cache-hit != 'true'
         run: |
@@ -77,7 +82,16 @@ jobs:
           python -m venv ${VENV_PATH}
           source ${VENV_PATH}/bin/activate
           pip install --upgrade pip
+          pip install torch==2.5.1 torchaudio==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements-test.txt
+      - name: test_compute_core
+        run: |
+          source ${VENV_PATH}/bin/activate
+          pytest tests/compute_framework_test.py tests/framework_batch_test.py tests/load_mem_data_loader_test.py tests/synthetic_data_loader_test.py -v
+      - name: test_fileless_synthetic
+        run: |
+          source ${VENV_PATH}/bin/activate
+          mpirun -np 2 pytest tests/dlio_benchmark_test.py -k test_fileless_synthetic -v
       - name: test_ai_logging
         env:
           DFTRACER_INC_METADATA: 1
@@ -91,6 +105,26 @@ jobs:
           source ${VENV_PATH}/bin/activate
           pytest tests/dlio_dataset_dimension_test.py -n 4 -v
           rm -rf outputs
+      - name: test_sampler_shuffle
+        run: |
+          source ${VENV_PATH}/bin/activate
+          mpirun -np 2 pytest tests/dlio_sampler_shuffle_test.py -v
+      - name: test_reader_batch_padding
+        run: |
+          source ${VENV_PATH}/bin/activate
+          pytest tests/dlio_reader_padding_test.py -v
+      - name: test_checkpoint_discovery
+        run: |
+          source ${VENV_PATH}/bin/activate
+          timeout --signal=TERM --kill-after=10s 180s mpirun -np 2 pytest tests/dlio_checkpoint_discovery_test.py -v
+      - name: test_file_shuffle
+        run: |
+          source ${VENV_PATH}/bin/activate
+          mpirun -np 2 pytest tests/dlio_file_shuffle_test.py -v
+      - name: test_daos_pytorch
+        run: |
+          source ${VENV_PATH}/bin/activate
+          pytest tests/dlio_daos_pytorch_test.py -v
       - name: test_checkpoint_epoch
         run: |
           source ${VENV_PATH}/bin/activate
@@ -212,6 +246,16 @@ jobs:
           mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_deadlock[npz-tensorflow-tensorflow-24-4]" -v
           mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_deadlock[npz-tensorflow-tensorflow-25-4]" -v
           mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_deadlock[npz-tensorflow-tensorflow-145-16]" -v
+          rm -rf data
+      - name: test_uneven_samples_multi_sample_files
+        run: |
+          source ${VENV_PATH}/bin/activate
+          mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_multi_sample_files[indexed_binary-pytorch-pytorch-2-64-8]" -v
+          mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_multi_sample_files[indexed_binary-pytorch-pytorch-25-6-4]" -v
+          mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_multi_sample_files[indexed_binary-pytorch-pytorch-13-50-8]" -v
+          mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_multi_sample_files[indexed_binary-tensorflow-tensorflow-25-6-4]" -v
+          mpirun -np 3 --oversubscribe pytest -k "test_uneven_samples_multi_sample_files[tfrecord-tensorflow-tensorflow-5-3-5]" -v
+          pytest -k "test_tfrecord_shards_preserve_record_ids" -v
           rm -rf data
       - name: test_custom_storage_root_train
         run: |
@@ -393,3 +437,25 @@ jobs:
           mpirun -np 1 pytest -k test_aistore_multi_threads[pytorch-0] -v
           mpirun -np 1 pytest -k test_aistore_multi_threads[pytorch-1] -v
           mpirun -np 1 pytest -k test_aistore_multi_threads[pytorch-2] -v
+      # DAOS tests run inside an ephemeral single-node DAOS server container (tests/daos),
+      # independent of the host python, so run once per matrix
+      - name: start_daos
+        if: matrix.python == '3.11' && matrix.venv == 'via-setup'
+        run: |
+          docker build -t dlio-daos tests/daos
+          docker run -d --name dlio-daos --cap-add SYS_PTRACE --tmpfs /mnt/daos:size=4g -v $PWD:/src dlio-daos
+          docker exec dlio-daos timeout 120 sh -c 'until dmg -i system query 2>/dev/null | grep -q Joined; do sleep 1; done'
+          docker exec dlio-daos dmg -i pool create --size=3G $DAOS_POOL
+          docker exec dlio-daos daos container create $DAOS_POOL $DAOS_CONT --type=POSIX
+      - name: test_daos
+        if: matrix.python == '3.11' && matrix.venv == 'via-setup'
+        timeout-minutes: 10
+        run: docker exec -e DAOS_POOL -e DAOS_CONT dlio-daos pytest tests/dlio_daos_benchmark_test.py -v
+      - name: daos_logs
+        if: failure() && matrix.python == '3.11' && matrix.venv == 'via-setup'
+        run: |
+          docker logs dlio-daos
+          docker exec dlio-daos cat /tmp/daos_engine.0.log
+      - name: stop_daos
+        if: always() && matrix.python == '3.11' && matrix.venv == 'via-setup'
+        run: docker rm -f dlio-daos
